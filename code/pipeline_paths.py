@@ -35,9 +35,7 @@ def _study_path(relative_or_absolute: str | Path) -> Path:
     """Resolve a study input against the study root.
 
     A drive path, or a POSIX absolute path, is kept as written. Any other path
-    is under PROJECT_ROOT. A leading slash on Windows is not a drive path, and
-    joining it directly would discard the study root, so that slash is removed
-    first.
+    is under PROJECT_ROOT.
     """
     path = Path(relative_or_absolute).expanduser()
     if path.is_absolute():
