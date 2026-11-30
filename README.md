@@ -405,7 +405,7 @@ outputs/final/
 
 Aggregates small upstream subbasins into larger watershed units. The merge threshold **`MIN_SUB_AREA`** (default 100 km²) is applied to **local** subbasin area — the size of each catchment polygon alone — not cumulative upstream drainage.
 
-Lakes are never merged. `frac_lake` and `lake_area` are copied from each surviving basin; they are not recomputed.
+Lakes are never merged and gauged basins are never merged downstream.
 
 Outputs:
 
