@@ -42,8 +42,6 @@ def _study_path(relative_or_absolute: str | Path) -> Path:
     path = Path(relative_or_absolute).expanduser()
     if path.is_absolute():
         return path.resolve()
-    if path.anchor:
-        path = Path(*path.parts[1:])
     return (PROJECT_ROOT / path).resolve()
 
 
