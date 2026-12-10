@@ -74,7 +74,14 @@ from shapely.geometry import Point, box
 from shapely.ops import unary_union
 from scipy.ndimage import distance_transform_edt, binary_erosion, binary_dilation
 
-from utilities import load_overrides, off_domain_boundary_outlet, point_distances_m, wgs84_point_coords
+from utilities import (
+    has_lake_features,
+    load_overrides,
+    off_domain_boundary_outlet,
+    point_distances_m,
+    warn_no_lakes,
+    wgs84_point_coords,
+)
 from pipeline_paths import (
     FDR_CENTERLINE,
     LAKE_ID_COLUMN,
@@ -1464,6 +1471,23 @@ def build_lake_conflict_database(
     return conflict_db
 
 
+def _copy_fdr_working_copy(fdr_raster_path, output_fdr_path):
+    """Copy the Pass 1 flow-direction raster to the lake-conditioned output path."""
+    if os.path.exists(output_fdr_path):
+        try:
+            os.remove(output_fdr_path)
+        except OSError:
+            pass
+
+    print("Creating mutable working copy of flow directions dataset...")
+    driver = gdal.GetDriverByName("GTiff")
+    src_ds_fdr = gdal.Open(fdr_raster_path)
+    co_options = ["COMPRESS=LZW", "TILED=YES", "BLOCKXSIZE=256", "BLOCKYSIZE=256"]
+    out_ds = driver.CreateCopy(output_fdr_path, src_ds_fdr, strict=0, options=co_options)
+    out_ds = None
+    src_ds_fdr = None
+
+
 def process_raster_reservoir_routing(
     fdr_raster_path,
     src_raster_path,
@@ -1514,9 +1538,20 @@ def process_raster_reservoir_routing(
     if mode not in ("full", "override"):
         raise ValueError(f"Unknown mode {mode!r}; expected 'full' or 'override'.")
 
+    no_lakes = False
     if rank == 0:
         setup_error = None
-        if mode == "override":
+        lakes = gpd.read_file(lakes_vector_path)
+        no_lakes = not has_lake_features(lakes)
+        if no_lakes:
+            # Pass 2 still reads fdr_lakes.tif. With nothing to edit, that file
+            # is an unchanged copy of the Pass 1 flow directions.
+            if mode == "full":
+                _copy_fdr_working_copy(fdr_raster_path, output_fdr_path)
+                print(f"Copied unchanged flow directions to {output_fdr_path}.")
+            warn_no_lakes(lakes_vector_path, "Stopping lake conditioning.")
+            setup_payload = {"no_lakes": True}
+        elif mode == "override":
             if not os.path.exists(output_fdr_path):
                 setup_error = (
                     f"Override mode needs an existing {output_fdr_path} from a "
@@ -1524,25 +1559,14 @@ def process_raster_reservoir_routing(
                 )
             elif not os.path.exists(overrides_csv_path):
                 setup_error = f"Override CSV not found: {overrides_csv_path}"
+            if setup_error is not None:
+                setup_payload = {"error": setup_error}
 
-    if rank == 0 and setup_error is None:
+    if rank == 0 and setup_error is None and not no_lakes:
         lookup_tables, streams_gdf = build_vector_lookup_tables(streams_vector_path)
-        lakes = gpd.read_file(lakes_vector_path)
 
         if mode == "full":
-            if os.path.exists(output_fdr_path):
-                try:
-                    os.remove(output_fdr_path)
-                except OSError:
-                    pass
-
-            print("Creating mutable working copy of flow directions dataset...")
-            driver = gdal.GetDriverByName("GTiff")
-            src_ds_fdr = gdal.Open(fdr_raster_path)
-            co_options = ["COMPRESS=LZW", "TILED=YES", "BLOCKXSIZE=256", "BLOCKYSIZE=256"]
-            out_ds = driver.CreateCopy(output_fdr_path, src_ds_fdr, strict=0, options=co_options)
-            out_ds = None
-            src_ds_fdr = None
+            _copy_fdr_working_copy(fdr_raster_path, output_fdr_path)
         else:
             print(f"Override mode: pasting re-run lakes into existing {output_fdr_path}")
 
@@ -1646,12 +1670,12 @@ def process_raster_reservoir_routing(
             "raster_meta": raster_meta,
             "lake_through_linknos": lake_through_linknos,
         }
-    elif rank == 0:
-        setup_payload = {"error": setup_error}
-    else:
+    elif rank != 0:
         setup_payload = None
 
     setup_payload = comm.bcast(setup_payload, root=0)
+    if setup_payload.get("no_lakes"):
+        return
     if "error" in setup_payload:
         if rank == 0:
             print(f"ERROR: {setup_payload['error']}")
@@ -1667,7 +1691,7 @@ def process_raster_reservoir_routing(
 
     if total_lakes == 0:
         if rank == 0:
-            print("No lakes to process.")
+            print("WARNING: no lakes were selected. Stopping lake conditioning.")
         return
 
     worker_count = mpi_size

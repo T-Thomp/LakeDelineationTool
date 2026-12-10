@@ -340,7 +340,78 @@ def _materialize_frame(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gpd.GeoDataFrame(frame, geometry=geom_name, crs=gdf.crs)
 
 
-def export_shapefile(gdf: gpd.GeoDataFrame, filename: str | Path) -> None:
+def has_lake_features(lakes) -> bool:
+    """True when the lake layer has at least one non-empty geometry."""
+    if lakes is None or getattr(lakes, "empty", True):
+        return False
+    geometry = lakes.geometry
+    empty = geometry.is_empty
+    if hasattr(empty, "fillna"):
+        empty = empty.fillna(True)
+    return bool((geometry.notna() & ~empty).any())
+
+
+def warn_no_lakes(lakes_path, detail: str) -> None:
+    """Print a non-fatal warning for a lake file that has no features."""
+    print(f"WARNING: {lakes_path} contains no lakes. {detail}")
+
+
+def _fiona_field_type(column: str, series: pd.Series) -> str:
+    if pd.api.types.is_bool_dtype(series) or pd.api.types.is_integer_dtype(series):
+        return "int"
+    if pd.api.types.is_float_dtype(series):
+        if column == "Slope":
+            return "float:24.15"
+        if column in WIDE_AREA_FLOAT_COLS:
+            return "float:24.1"
+        return "float:24.3"
+    return f"str:{SHAPEFILE_MAX_STRING}"
+
+
+def _write_empty_shapefile(
+    gdf: gpd.GeoDataFrame,
+    filename: str | Path,
+    geometry_type: str | None,
+) -> None:
+    """Write a schema-only shapefile. An empty frame has no geometry type to infer."""
+    geom_type = geometry_type
+    if not geom_type:
+        kinds = [kind for kind in gdf.geom_type.dropna().unique().tolist() if kind]
+        geom_type = kinds[0] if len(kinds) == 1 else None
+    if not geom_type:
+        raise ValueError(
+            f"{filename}: an empty shapefile needs a geometry type such as Point or Polygon."
+        )
+    properties = {}
+    geom_name = gdf.geometry.name
+    for col in gdf.columns:
+        if col == geom_name:
+            continue
+        series = gdf[col]
+        if isinstance(series, pd.DataFrame):
+            series = series.iloc[:, 0]
+        properties[col] = _fiona_field_type(col, series)
+    schema = {"geometry": geom_type, "properties": properties}
+    try:
+        gdf.to_file(filename, driver="ESRI Shapefile", schema=schema, engine="fiona")
+    except Exception as exc:
+        print(
+            f"Fiona export failed for {filename} ({exc}); "
+            f"writing an empty {geom_type} shapefile."
+        )
+        gdf.to_file(
+            filename,
+            driver="ESRI Shapefile",
+            engine="pyogrio",
+            geometry_type=geom_type,
+        )
+
+
+def export_shapefile(
+    gdf: gpd.GeoDataFrame,
+    filename: str | Path,
+    geometry_type: str | None = None,
+) -> None:
     """Write a shapefile with short column names and wide DBF floats (Fiona schema)."""
     export_gdf = prepare_shapefile_frame(gdf, filename)
     if not export_gdf.columns.is_unique:
@@ -363,6 +434,10 @@ def export_shapefile(gdf: gpd.GeoDataFrame, filename: str | Path) -> None:
     int_cols = export_gdf.select_dtypes(include=["int64", "int32"]).columns
     for col in int_cols:
         export_gdf[col] = export_gdf[col].fillna(-1).astype(int)
+
+    if len(export_gdf) == 0:
+        _write_empty_shapefile(export_gdf, filename, geometry_type)
+        return
 
     try:
         schema = gpd.io.file.infer_schema(export_gdf)
