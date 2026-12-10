@@ -12,6 +12,7 @@ from shapely.ops import linemerge, snap
 from shapely.geometry import MultiLineString
 
 from utilities import (
+    endpoint_lengths_m,
     export_shapefile,
     fold_lineless_catchments,
     repair_flowpath_geometries,
@@ -217,31 +218,24 @@ def bypass_phantom_streams(streams_path, basins_path, output_path, streams=None,
         if geom is None or geom.is_empty:
             continue
 
-        if geom.geom_type == "MultiLineString":
-            coords = []
-            for line in geom.geoms:
-                coords.extend(list(line.coords))
-        else:
-            coords = list(geom.coords)
-
-        if not coords:
-            continue
-
-        start = coords[0]
-        end = coords[-1]
-
-        # Straight length
-        if "StraightL" in cleaned.columns:
-            cleaned.at[idx, "StraightL"] = ((end[0] - start[0]) ** 2 + (end[1] - start[1]) ** 2) ** 0.5
-
         # DOUTMID
         if "DOUTSTART" in cleaned.columns and "DOUTEND" in cleaned.columns and "DOUTMID" in cleaned.columns:
             cleaned.at[idx, "DOUTMID"] = (cleaned.at[idx, "DOUTSTART"] + cleaned.at[idx, "DOUTEND"]) / 2
 
-        # Slope
-        if "Slope" in cleaned.columns and "Length" in cleaned.columns and "strmDrop" in cleaned.columns:
+        # Slope uses TauDEM's length, the same path as strmDrop.
+        if (
+            "Slope" in cleaned.columns
+            and "Length" in cleaned.columns
+            and "strmDrop" in cleaned.columns
+        ):
             length_val = cleaned.at[idx, "Length"]
-            cleaned.at[idx, "Slope"] = (cleaned.at[idx, "strmDrop"] / length_val) if length_val > 0 else 0
+            drop = cleaned.at[idx, "strmDrop"]
+            cleaned.at[idx, "Slope"] = (drop / length_val) if length_val > 0 else 0
+
+    if "StraightL" in cleaned.columns:
+        cleaned["StraightL"] = endpoint_lengths_m(
+            cleaned.geometry, cleaned.crs or original_crs
+        ).to_numpy()
 
     # ---------------------------------------------------------------
     # Clean fields for shapefile export
