@@ -61,6 +61,7 @@ from shapely.geometry import box
 
 from conditionLakes import D8_DIRS, get_d8_direction, get_d8_offset, rasterize_geometry
 from pipeline_paths import FDR_CENTERLINE, INPUT_DEM, PASS1_STREAMS, PREP_LAKES
+from utilities import has_lake_features, warn_no_lakes
 
 gdal.UseExceptions()
 
@@ -515,7 +516,11 @@ def load_lakes(lakes_path, raster_proj):
     if not os.path.exists(lakes_path):
         print(f"No lakes file at {lakes_path}; lake cells will not be protected.")
         return None
-    return gpd.read_file(lakes_path).to_crs(raster_proj)
+    lakes = gpd.read_file(lakes_path)
+    if not has_lake_features(lakes):
+        warn_no_lakes(lakes_path, "Lake cells will not be protected.")
+        return None
+    return lakes.to_crs(raster_proj)
 
 
 def condition_streams(csv_path, dem_path, fdr_path, lakes_path, streams_path):
