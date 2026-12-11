@@ -10,7 +10,6 @@ if __name__ == "__main__":
 import numpy as np
 import pandas as pd
 import geopandas as gpd
-from osgeo import gdal, ogr, osr
 from shapely.geometry import Point
 from scipy.ndimage import binary_erosion
 
@@ -18,7 +17,6 @@ from pipeline_paths import (
     FDR_CENTERLINE,
     FINAL_POUR_POINTS,
     LAKE_ID_COLUMN,
-    PASS1_BASINS,
     PASS2_STREAMS,
     PASS2_WATERSHEDS_TIF,
     PREP_GAUGES,
@@ -27,10 +25,17 @@ from pipeline_paths import (
     TAUDEM_D8,
     ensure_output_dirs,
 )
-from utilities import export_shapefile, off_domain_boundary_outlet, strip_point_join_artifacts
+from utilities import (
+    export_shapefile,
+    has_lake_features,
+    off_domain_boundary_outlet,
+    raster_extent_polygon,
+    strip_point_join_artifacts,
+    warn_no_lakes,
+)
 
-# Enable GDAL exceptions to catch raster I/O issues cleanly
-gdal.UseExceptions()
+# GDAL is imported only when lake polygons are present. A basin with no lakes
+# writes gauge pour points and does not open the flow-direction rasters.
 
 def load_gauges(gauges_path, target_crs):
     """Load gauge points, or return an empty frame if the file is missing."""
@@ -80,18 +85,70 @@ REVERSE_D8 = {
     (1, 1): 4    # Neighbor is SE, must flow NW
 }
 
+def _empty_pour_points(crs):
+    return gpd.GeoDataFrame(columns=["name", "point_type", "geometry"], crs=crs)
+
+
+def _export_pour_points(paths, streams_gdf, lake_pts, gauges):
+    """Write lake nodes and the pour-point file used by TauDEM Pass 3."""
+    print("\n[4/5] Formatting and writing internal lake network features...")
+    os.makedirs(os.path.dirname(paths["out_lake_nodes"]), exist_ok=True)
+    export_shapefile(
+        strip_point_join_artifacts(lake_pts),
+        paths["out_lake_nodes"],
+        geometry_type="Point",
+    )
+    print(f"  -> Successfully saved pure reservoir node intersections to: {paths['out_lake_nodes']}")
+
+    if gauges.empty:
+        export_gdf = lake_pts
+    else:
+        for col in ("STATION_NO", "STATION_NU", "STATION_NUMBER", "STATION_NM", "STATION_NA", "STATION_NAME"):
+            if col in gauges.columns:
+                gauge_col = col
+                break
+        else:
+            gauge_col = "STATION_NAME"
+        gauge_pts = gauges.rename(columns={gauge_col: "name"}).copy()
+        gauge_pts["point_type"] = "gauge"
+        gauge_pts = gauge_pts[["name", "point_type", "geometry"]]
+
+        if gauge_pts.crs != streams_gdf.crs:
+            gauge_pts = gauge_pts.to_crs(streams_gdf.crs)
+
+        export_gdf = gpd.GeoDataFrame(
+            pd.concat([lake_pts, gauge_pts], ignore_index=True), crs=streams_gdf.crs,
+        )
+
+    print("\n[5/5] Merging hydrologic layers and creating final master shapefile...")
+    os.makedirs(os.path.dirname(paths["out"]), exist_ok=True)
+    export_shapefile(
+        strip_point_join_artifacts(export_gdf),
+        paths["out"],
+        geometry_type="Point",
+    )
+    print("\n" + "=" * 40 + "\nFINISH: Processing complete.\n" + "=" * 40)
+
+
 def extract_reservoir_io_points(paths):
     print("\n" + "="*40 + "\nTAUDEM RASTER POUR POINT EXTRACTION\n" + "="*40)
     
     # [1/5] Coordinate System & Data Setup
     print("\n[1/5] Loading datasets (Vectors & Rasters)...")
     streams_gdf = gpd.read_file(paths["river"])
-    target_crs_wkt = streams_gdf.crs.to_wkt()
-    
-    wsno_to_link, link_to_downstream = build_vector_lookup_tables(paths["river"])
     lakes = gpd.read_file(paths["lakes"])
     gauges = load_gauges(paths["gauges"], streams_gdf.crs)
-    
+    if not has_lake_features(lakes):
+        warn_no_lakes(paths["lakes"], "Skipping lake pour points.")
+        _export_pour_points(paths, streams_gdf, _empty_pour_points(streams_gdf.crs), gauges)
+        return
+
+    from osgeo import gdal, ogr, osr
+
+    gdal.UseExceptions()
+    target_crs_wkt = streams_gdf.crs.to_wkt()
+    wsno_to_link, link_to_downstream = build_vector_lookup_tables(paths["river"])
+
     ds_fdr = gdal.Open(paths["fdr"])
     ds_src = gdal.Open(paths["stream"])
     ds_w   = gdal.Open(paths["w_raster"])
@@ -108,8 +165,7 @@ def extract_reservoir_io_points(paths):
     
     lakes = lakes.to_crs(raster_proj)
     streams_on_raster = streams_gdf.to_crs(raster_proj)
-    geofabric = gpd.read_file(PASS1_BASINS).to_crs(raster_proj)
-    geofabric_domain = geofabric.geometry.union_all()
+    dem_domain = raster_extent_polygon(ds_fdr)
 
     src_srs = osr.SpatialReference()
     src_srs.ImportFromWkt(raster_proj)
@@ -317,22 +373,29 @@ def extract_reservoir_io_points(paths):
             else:
                 resolved_inflows.append(inf)
 
-        # One outlet for the whole lake, including every place it leaves the basins.
+        # Boundary fallback only when the lake leaves the DEM and no real DS outlet
+        # was delineated (e.g. outlet itself is off-DEM). If US is off-DEM but the
+        # DS outlet is on-DEM, keep the delineated outflow and skip the edge point.
         full_geom = lake_unions.get(lake_id, geom)
-        boundary_outlet = off_domain_boundary_outlet(full_geom, geofabric_domain, streams_on_raster)
-        if boundary_outlet is not None:
-            final_outflows = []
+        boundary_outlet = off_domain_boundary_outlet(full_geom, dem_domain, streams_on_raster)
+        if boundary_outlet is not None and not final_outflows:
             if lake_id not in placed_boundary_outlets:
                 placed_boundary_outlets.add(lake_id)
                 print(
-                    f"Warning: lake {lake_id} is off the geofabric domain. "
-                    "Outlet set to the center of the lake on the domain boundary."
+                    f"Warning: lake {lake_id} is off the DEM. "
+                    "Outlet set to the midpoint of the lake on the DEM boundary."
                 )
                 outlet_point, _terminal_link, _exit_links = boundary_outlet
                 transformed_pt = raster_to_stream_transform.TransformPoint(outlet_point.x, outlet_point.y)
                 final_lake_records.append({
                     'lake_id': lake_id, 'flow_type': 'outflow', 'geometry': Point(transformed_pt[0], transformed_pt[1])
                 })
+        elif boundary_outlet is not None and final_outflows and lake_id not in placed_boundary_outlets:
+            placed_boundary_outlets.add(lake_id)
+            print(
+                f"Lake {lake_id} crosses the DEM edge, "
+                "but a delineated outlet was found; keeping the real outflow."
+            )
 
         # Save Projected Records using cell-centering offsets (+0.5)
         for out in final_outflows:
@@ -355,48 +418,14 @@ def extract_reservoir_io_points(paths):
 
     # Close raster datasets safely
     ds_fdr = None; ds_src = None; ds_w = None; ds_fac = None
-    
-    # [4/5] Formatting & Exporting Intermediary Lake Node File
-    print("\n[4/5] Formatting and writing internal lake network features...")
+
     if final_lake_records:
         lake_pts = gpd.GeoDataFrame(final_lake_records, crs=streams_gdf.crs)
-        lake_pts['name'] = 'Lake_' + lake_pts['lake_id'].astype(str)
-        lake_pts = lake_pts.rename(columns={'flow_type': 'point_type'})[['name', 'point_type', 'geometry']]
+        lake_pts["name"] = "Lake_" + lake_pts["lake_id"].astype(str)
+        lake_pts = lake_pts.rename(columns={"flow_type": "point_type"})[["name", "point_type", "geometry"]]
     else:
-        lake_pts = gpd.GeoDataFrame(columns=['name', 'point_type', 'geometry'], crs=streams_gdf.crs)
-
-    os.makedirs(os.path.dirname(paths["out_lake_nodes"]), exist_ok=True)
-    export_shapefile(strip_point_join_artifacts(lake_pts), paths["out_lake_nodes"])
-    print(f"  -> Successfully saved pure reservoir node intersections to: {paths['out_lake_nodes']}")
-
-    # Process Gauges (optional)
-    if gauges.empty:
-        export_gdf = lake_pts
-    else:
-        for col in ("STATION_NO", "STATION_NU", "STATION_NUMBER", "STATION_NM", "STATION_NA", "STATION_NAME"):
-            if col in gauges.columns:
-                gauge_col = col
-                break
-        else:
-            gauge_col = "STATION_NAME"
-        gauge_pts = gauges.rename(columns={gauge_col: 'name'}).copy()
-        gauge_pts['point_type'] = 'gauge'
-        gauge_pts = gauge_pts[['name', 'point_type', 'geometry']]
-
-        if gauge_pts.crs != streams_gdf.crs:
-            gauge_pts = gauge_pts.to_crs(streams_gdf.crs)
-
-        export_gdf = gpd.GeoDataFrame(
-            pd.concat([lake_pts, gauge_pts], ignore_index=True), crs=streams_gdf.crs,
-        )
-
-    # [5/5] Combining Features & Final Vector Layer Export
-    print("\n[5/5] Merging hydrologic layers and creating final master shapefile...")
-
-    os.makedirs(os.path.dirname(paths["out"]), exist_ok=True)
-    export_shapefile(strip_point_join_artifacts(export_gdf), paths["out"])
-    
-    print("\n" + "="*40 + "\nFINISH: Processing complete.\n" + "="*40)
+        lake_pts = _empty_pour_points(streams_gdf.crs)
+    _export_pour_points(paths, streams_gdf, lake_pts, gauges)
 
 
 # =====================================================================

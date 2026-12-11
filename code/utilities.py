@@ -12,7 +12,7 @@ from pathlib import Path
 import geopandas as gpd
 import pandas as pd
 from pyproj import Geod
-from shapely.geometry import LineString, MultiLineString, Point
+from shapely.geometry import LineString, MultiLineString, Point, box
 from shapely.ops import linemerge, nearest_points, unary_union
 
 # Global equal-area CRS in metres (WGS 84 / NSIDC EASE-Grid 2.0 Global).
@@ -190,16 +190,56 @@ def _on_domain_boundary(point, domain_geom, tolerance):
     return point is not None and domain_geom.boundary.distance(point) <= tolerance
 
 
-def off_domain_boundary_outlet(lake_geom, domain_geom, streams):
-    """Outlet where a lake runs off the geofabric.
+def raster_extent_polygon(raster, target_crs=None):
+    """Return a shapely polygon for a raster's geographic extent.
 
-    ``domain_geom`` is the basin coverage, not the raster rectangle. Returns
-    ``(point, link_id, exit_ids)`` when part of the lake lies outside that
-    coverage and a stream in the lake is terminal or meets the domain edge.
-    The point is the midpoint of the most downstream exit, on the domain
-    boundary. ``exit_ids`` is every exit link, one per place the lake leaves.
-    Returns None when the lake is inside the domain or the stream keeps going
-    to a real downstream link.
+    ``raster`` may be a path or an open GDAL dataset. When ``target_crs`` is
+    set, the box is reprojected from the raster CRS into that CRS.
+    """
+    from osgeo import gdal
+
+    owns_dataset = False
+    if isinstance(raster, (str, Path, os.PathLike)):
+        dataset = gdal.Open(str(raster))
+        owns_dataset = True
+    else:
+        dataset = raster
+    if dataset is None:
+        raise FileNotFoundError(f"Could not open raster for extent: {raster}")
+
+    try:
+        gt = dataset.GetGeoTransform()
+        x0, dx, _rx, y0, _ry, dy = gt
+        x1 = x0 + dataset.RasterXSize * dx
+        y1 = y0 + dataset.RasterYSize * dy
+        extent = box(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        raster_crs = dataset.GetProjection() or None
+    finally:
+        if owns_dataset:
+            dataset = None
+
+    if target_crs is None or not raster_crs:
+        return extent
+    return (
+        gpd.GeoDataFrame(geometry=[extent], crs=raster_crs)
+        .to_crs(target_crs)
+        .geometry.iloc[0]
+    )
+
+
+def off_domain_boundary_outlet(lake_geom, domain_geom, streams):
+    """Outlet where a lake runs off the DEM.
+
+    ``domain_geom`` should be the DEM (or FDR) raster rectangle, not the
+    geofabric basin union. Returns ``(point, link_id, exit_ids)`` when part of
+    the lake lies outside that extent and a stream in the lake is terminal or
+    meets the DEM edge. The point is the midpoint of the most downstream exit
+    on the DEM boundary. ``exit_ids`` is every exit link, one per place the
+    lake leaves. Returns None when the lake is inside the DEM or the stream
+    keeps going to a real downstream link.
+
+    Callers must prefer a real delineated outflow when one exists. An upstream
+    edge crossing alone is not enough to replace a valid downstream outlet.
     """
     if lake_geom is None or lake_geom.is_empty or domain_geom is None or domain_geom.is_empty:
         return None
@@ -340,7 +380,78 @@ def _materialize_frame(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gpd.GeoDataFrame(frame, geometry=geom_name, crs=gdf.crs)
 
 
-def export_shapefile(gdf: gpd.GeoDataFrame, filename: str | Path) -> None:
+def has_lake_features(lakes) -> bool:
+    """True when the lake layer has at least one non-empty geometry."""
+    if lakes is None or getattr(lakes, "empty", True):
+        return False
+    geometry = lakes.geometry
+    empty = geometry.is_empty
+    if hasattr(empty, "fillna"):
+        empty = empty.fillna(True)
+    return bool((geometry.notna() & ~empty).any())
+
+
+def warn_no_lakes(lakes_path, detail: str) -> None:
+    """Print a non-fatal warning for a lake file that has no features."""
+    print(f"WARNING: {lakes_path} contains no lakes. {detail}")
+
+
+def _fiona_field_type(column: str, series: pd.Series) -> str:
+    if pd.api.types.is_bool_dtype(series) or pd.api.types.is_integer_dtype(series):
+        return "int"
+    if pd.api.types.is_float_dtype(series):
+        if column == "Slope":
+            return "float:24.15"
+        if column in WIDE_AREA_FLOAT_COLS:
+            return "float:24.1"
+        return "float:24.3"
+    return f"str:{SHAPEFILE_MAX_STRING}"
+
+
+def _write_empty_shapefile(
+    gdf: gpd.GeoDataFrame,
+    filename: str | Path,
+    geometry_type: str | None,
+) -> None:
+    """Write a schema-only shapefile. An empty frame has no geometry type to infer."""
+    geom_type = geometry_type
+    if not geom_type:
+        kinds = [kind for kind in gdf.geom_type.dropna().unique().tolist() if kind]
+        geom_type = kinds[0] if len(kinds) == 1 else None
+    if not geom_type:
+        raise ValueError(
+            f"{filename}: an empty shapefile needs a geometry type such as Point or Polygon."
+        )
+    properties = {}
+    geom_name = gdf.geometry.name
+    for col in gdf.columns:
+        if col == geom_name:
+            continue
+        series = gdf[col]
+        if isinstance(series, pd.DataFrame):
+            series = series.iloc[:, 0]
+        properties[col] = _fiona_field_type(col, series)
+    schema = {"geometry": geom_type, "properties": properties}
+    try:
+        gdf.to_file(filename, driver="ESRI Shapefile", schema=schema, engine="fiona")
+    except Exception as exc:
+        print(
+            f"Fiona export failed for {filename} ({exc}); "
+            f"writing an empty {geom_type} shapefile."
+        )
+        gdf.to_file(
+            filename,
+            driver="ESRI Shapefile",
+            engine="pyogrio",
+            geometry_type=geom_type,
+        )
+
+
+def export_shapefile(
+    gdf: gpd.GeoDataFrame,
+    filename: str | Path,
+    geometry_type: str | None = None,
+) -> None:
     """Write a shapefile with short column names and wide DBF floats (Fiona schema)."""
     export_gdf = prepare_shapefile_frame(gdf, filename)
     if not export_gdf.columns.is_unique:
@@ -363,6 +474,10 @@ def export_shapefile(gdf: gpd.GeoDataFrame, filename: str | Path) -> None:
     int_cols = export_gdf.select_dtypes(include=["int64", "int32"]).columns
     for col in int_cols:
         export_gdf[col] = export_gdf[col].fillna(-1).astype(int)
+
+    if len(export_gdf) == 0:
+        _write_empty_shapefile(export_gdf, filename, geometry_type)
+        return
 
     try:
         schema = gpd.io.file.infer_schema(export_gdf)

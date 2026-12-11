@@ -33,6 +33,7 @@ import geopandas as gpd
 import pandas as pd
 from shapely.geometry import box
 
+from utilities import export_shapefile, has_lake_features, warn_no_lakes
 from pipeline_paths import (
     INPUT_LAKES,
     LAKE_AREA_COLUMN,
@@ -191,6 +192,10 @@ def export_filtered_lakes(lakes: gpd.GeoDataFrame, paths: dict[str, str]) -> Non
     output_shp = paths["output_shp"]
     Path(output_shp).parent.mkdir(parents=True, exist_ok=True)
     print(f"Saving {len(lakes)} filtered lakes to {output_shp}...")
+    if not has_lake_features(lakes):
+        warn_no_lakes(output_shp, "Writing an empty lake shapefile.")
+        export_shapefile(lakes, output_shp, geometry_type="Polygon")
+        return
     lakes.to_file(output_shp)
 
 
