@@ -1206,12 +1206,22 @@ def process_single_lake(
             shapely_wkt.loads(domain_outlet_wkt), gt, xoff, yoff, routed_mask,
         )
 
-    if domain_outlet is not None:
+    # Prefer a real delineated stream exit when US is off-domain but DS is not.
+    if domain_outlet is not None and not surviving_candidates:
+        print(
+            f"Warning: lake {lake_id} is off the geofabric domain. "
+            "Outlet set to the center of the lake on the domain boundary."
+        )
         chosen_outlet = {"win_rc": domain_outlet, "point": None, "link_no": -1, "local_accum": -1}
         selection_type = "domain_boundary"
         is_carved_override = False
         breakout_path = []
     else:
+        if domain_outlet is not None and surviving_candidates:
+            print(
+                f"Lake {lake_id} crosses the geofabric domain edge, "
+                "but a delineated outlet was found; keeping the real outflow."
+            )
         chosen_outlet, selection_type, is_carved_override, breakout_path = select_outlet_for_lake(
             lake_id,
             surviving_candidates,
@@ -1642,10 +1652,7 @@ def process_raster_reservoir_routing(
             if lake_id not in manual_outlet_ids:
                 found = off_domain_boundary_outlet(lake_geometry, geofabric_domain, streams_on_raster)
                 if found is not None:
-                    print(
-                        f"Warning: lake {lake_id} is off the geofabric domain. "
-                        "Outlet set to the center of the lake on the domain boundary."
-                    )
+                    # Used only if no real stream exit is found during routing.
                     domain_outlet_wkt = found[0].wkt
             lake_cell_counts.append(estimate_lake_grid_cells(lake_geometry, cell_size))
             lake_rows.append(serialize_lake_row(

@@ -200,6 +200,9 @@ def off_domain_boundary_outlet(lake_geom, domain_geom, streams):
     boundary. ``exit_ids`` is every exit link, one per place the lake leaves.
     Returns None when the lake is inside the domain or the stream keeps going
     to a real downstream link.
+
+    Callers must prefer a real delineated outflow when one exists. An upstream
+    edge crossing alone is not enough to replace a valid downstream outlet.
     """
     if lake_geom is None or lake_geom.is_empty or domain_geom is None or domain_geom.is_empty:
         return None

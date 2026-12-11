@@ -374,11 +374,12 @@ def extract_reservoir_io_points(paths):
             else:
                 resolved_inflows.append(inf)
 
-        # One outlet for the whole lake, including every place it leaves the basins.
+        # Boundary fallback only when the lake leaves the domain and no real DS outlet
+        # was delineated (e.g. outlet itself is off-domain). If US is off-domain but the
+        # DS outlet is on-domain, keep the delineated outflow and skip the edge point.
         full_geom = lake_unions.get(lake_id, geom)
         boundary_outlet = off_domain_boundary_outlet(full_geom, geofabric_domain, streams_on_raster)
-        if boundary_outlet is not None:
-            final_outflows = []
+        if boundary_outlet is not None and not final_outflows:
             if lake_id not in placed_boundary_outlets:
                 placed_boundary_outlets.add(lake_id)
                 print(
@@ -390,6 +391,12 @@ def extract_reservoir_io_points(paths):
                 final_lake_records.append({
                     'lake_id': lake_id, 'flow_type': 'outflow', 'geometry': Point(transformed_pt[0], transformed_pt[1])
                 })
+        elif boundary_outlet is not None and final_outflows and lake_id not in placed_boundary_outlets:
+            placed_boundary_outlets.add(lake_id)
+            print(
+                f"Lake {lake_id} crosses the geofabric domain edge, "
+                "but a delineated outlet was found; keeping the real outflow."
+            )
 
         # Save Projected Records using cell-centering offsets (+0.5)
         for out in final_outflows:

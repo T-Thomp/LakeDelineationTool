@@ -732,10 +732,11 @@ def process_reservoir_basins(paths: dict[str, str] | None = None):
 
         lake_geom = lake_polys.geometry.union_all()
         has_override = not overrides_gdf[overrides_gdf["lake_id"] == str(l_id)].empty
+        # Prefer a real delineated outflow when US is off-domain but the DS outlet is not.
         boundary_outlet = None if has_override else off_domain_boundary_outlet(lake_geom, domain, streams)
 
         exit_links = set()
-        if boundary_outlet is not None:
+        if boundary_outlet is not None and out_pts.empty:
             print(
                 f"Warning: lake {l_id} is off the geofabric domain. "
                 "Outlet set to the center of the lake on the domain boundary."
@@ -746,6 +747,12 @@ def process_reservoir_basins(paths: dict[str, str] | None = None):
         else:
             if out_pts.empty:
                 continue
+
+            if boundary_outlet is not None:
+                print(
+                    f"Lake {l_id} crosses the geofabric domain edge, "
+                    "but a delineated outlet was found; keeping the real outflow."
+                )
 
             # B. Outlet selection
             outflow_candidates = build_outflow_candidates(
