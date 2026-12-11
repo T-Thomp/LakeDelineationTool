@@ -40,6 +40,11 @@ The surviving aggregate always keeps its original LINKNO, DSLINKNO and pour-poin
 attributes. USContArea / DSContArea follow the merge type: a linear merge keeps
 the upstream USContArea and the downstream DSContArea; a sideways merge sums the
 two DSContArea values.
+
+Basin area for the merge rules is ground area, measured on a copy in a global
+equal-area CRS. Stream Length and Slope stay TauDEM's: Length is never
+recomputed from the line, and Slope is strmDrop / Length. The dissolve and
+the written geometries stay in the layer's own coordinate system.
 """
 
 from __future__ import annotations
@@ -61,7 +66,14 @@ import numpy as np
 import pandas as pd
 import shapely
 
-from utilities import coerce_flowpath_geometry, export_shapefile, repair_flowpath_geometries
+from utilities import (
+  areas_m2,
+  coerce_flowpath_geometry,
+  endpoint_lengths_m,
+  export_shapefile,
+  lengths_m,
+  repair_flowpath_geometries,
+)
 from pipeline_paths import (
   FINAL_BASINS,
   FINAL_BASINS_AGG,
@@ -170,12 +182,19 @@ def prepare_input_tables(
     for d in pd.to_numeric(basin[NEXT_DOWN_ID], errors="coerce")
   ]
 
-  if AREA_KM2 in basin.columns:
-    basin["_unitarea"] = pd.to_numeric(basin[AREA_KM2], errors="coerce")
-    missing = basin["_unitarea"].isna()
-    basin.loc[missing, "_unitarea"] = basin.loc[missing, "geometry"].area * AREA_SCALE
-  else:
-    basin["_unitarea"] = basin.geometry.area * AREA_SCALE
+  measure_crs = basin.crs or river.crs
+  if measure_crs is None:
+    raise ValueError(
+      "Basin and stream layers have no CRS, so area cannot be measured."
+    )
+  if basin.crs is None:
+    basin = basin.set_crs(measure_crs)
+  if river.crs is None:
+    river = river.set_crs(measure_crs)
+
+  # Ground area in km². The polygons above are still in the study CRS.
+  # Stream Length is left as TauDEM wrote it. Slope is strmDrop / that length.
+  basin["_unitarea"] = areas_m2(basin.geometry, basin.crs).to_numpy() * AREA_SCALE
 
   if LAKE_FLAG in basin.columns:
     basin["_is_lake"] = pd.to_numeric(basin[LAKE_FLAG], errors="coerce").fillna(0) > 0
@@ -227,7 +246,9 @@ def shared_border_lengths(basin: gpd.GeoDataFrame, id_col: str = BASIN_ID) -> di
   geom_by_id = dict(zip(geoms[id_col].to_numpy(), geoms.geometry.to_numpy()))
   left_bound = shapely.boundary(np.array([geom_by_id[i] for i in left_ids]))
   right_bound = shapely.boundary(np.array([geom_by_id[i] for i in right_ids]))
-  lengths = shapely.length(shapely.intersection(left_bound, right_bound))
+  # Shared border in ground metres. The polygons stay in the study CRS.
+  shared = shapely.intersection(left_bound, right_bound)
+  lengths = lengths_m(gpd.GeoSeries(shared, crs=geoms.crs), geoms.crs).to_numpy()
   for a, b, length in zip(left_ids, right_ids, lengths):
     if length > 0:
       border[int(a)][int(b)] = float(length)
@@ -603,22 +624,6 @@ def _merge_lines(geom):
   return coerce_flowpath_geometry(geom)
 
 
-def _straight_length(geom) -> float:
-  """Distance between the first and last vertex of a reach."""
-  if geom is None or geom.is_empty:
-    return 0.0
-  if geom.geom_type == "MultiLineString":
-    coords = [xy for part in geom.geoms for xy in part.coords]
-  elif geom.geom_type == "LineString":
-    coords = list(geom.coords)
-  else:
-    return 0.0
-  if len(coords) < 2:
-    return 0.0
-  (x0, y0), (x1, y1) = coords[0][:2], coords[-1][:2]
-  return float(((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5)
-
-
 def _validate_topology(
   basins: gpd.GeoDataFrame, rivers: gpd.GeoDataFrame, outlet_value: int
 ) -> None:
@@ -689,7 +694,7 @@ def build_outputs(
   agg_river["geometry"] = agg_river.geometry.map(_merge_lines)
   agg_river[NEXT_DOWN_ID] = agg_river[RIVER_ID].map(g.down).astype("int64")
   if STRAIGHT_LEN in agg_river.columns:
-    agg_river[STRAIGHT_LEN] = agg_river.geometry.map(_straight_length)
+    agg_river[STRAIGHT_LEN] = endpoint_lengths_m(agg_river.geometry, agg_river.crs).to_numpy()
   agg_river[SLOPE] = _slope_from_strm_drop_and_length(
     agg_river[LENGTH], agg_river[STRM_DROP], min_riv_slope
   )

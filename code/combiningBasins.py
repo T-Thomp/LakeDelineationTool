@@ -76,10 +76,17 @@ if __name__ == "__main__":
 import geopandas as gpd
 import numpy as np
 import pandas as pd
-import shapely
 from shapely.geometry import MultiPolygon, Point
 
-from utilities import load_overrides, off_domain_boundary_outlet
+from utilities import (
+    areas_m2,
+    endpoint_lengths_m,
+    lengths_m,
+    load_overrides,
+    off_domain_boundary_outlet,
+    point_distances_m,
+    wgs84_point_coords,
+)
 from pipeline_paths import (
     PATHS as PIPELINE_PATHS,
     LAKE_AREA_COLUMN,
@@ -257,13 +264,21 @@ def build_outflow_candidates(out_pts, streams, buffer_dist, link_to_dout, link_t
       gauge_dist  - distance to nearest gauge within GAUGE_SEARCH_RADIUS
     """
     candidates = []
+    gauge_lon = gauge_lat = gauge_index = None
+    gauge_crs = None
+    if gauges is not None and not gauges.empty:
+        gauge_crs = gauges.crs or streams.crs
+        gauge_lon, gauge_lat, gauge_index = wgs84_point_coords(gauges.geometry, gauge_crs)
     for _, row in out_pts.iterrows():
         point = row.geometry
         link_no = get_validated_node_connection(point, streams, buffer_dist, "outflow")
         if link_no is None:
             continue
 
-        gauge_distances = gauges.distance(point)
+        if gauge_lon is None:
+            gauge_distances = pd.Series(dtype=float)
+        else:
+            gauge_distances = point_distances_m(gauge_lon, gauge_lat, gauge_index, point, gauge_crs)
         valid_gauges = gauge_distances[gauge_distances <= GAUGE_SEARCH_RADIUS]
         candidates.append({
             "link_no": link_no,
@@ -463,7 +478,10 @@ def collect_internal_links(lake_geom, in_pts, raw_outflow_candidates, streams, b
     # Method 2: geometric intersection with lake polygon
     for _, row in streams[streams.intersects(lake_geom)].iterrows():
         sid = int(row["LINKNO"])
-        overlap_len = row.geometry.intersection(lake_geom).length
+        overlap = row.geometry.intersection(lake_geom)
+        overlap_len = (
+            float(lengths_m([overlap], streams.crs).iloc[0]) if not overlap.is_empty else 0.0
+        )
         mid_inside = lake_geom.contains(row.geometry.interpolate(0.5, normalized=True))
         coords = list(row.geometry.coords)
         both_tips_inside = lake_geom.contains(Point(coords[0])) and lake_geom.contains(Point(coords[-1]))
@@ -583,26 +601,6 @@ def build_stream_agg_logic(streams):
     return agg_logic
 
 
-def straight_length(geom):
-    """Distance between the first and last vertex of a reach."""
-    if geom is None or geom.is_empty:
-        return 0.0
-    if geom.geom_type == "MultiLineString":
-        merged = shapely.line_merge(geom)
-        if not merged.is_empty:
-            geom = merged
-    if geom.geom_type == "MultiLineString":
-        coords = [xy for part in geom.geoms for xy in part.coords]
-    elif geom.geom_type == "LineString":
-        coords = list(geom.coords)
-    else:
-        return 0.0
-    if len(coords) < 2:
-        return 0.0
-    (x0, y0), (x1, y1) = coords[0][:2], coords[-1][:2]
-    return float(((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5)
-
-
 def apply_lake_metrics(streams_dissolved, lake_metrics):
     """Assign path-traced hydrometric values and recalculate Slope on merged links."""
     for merged_id, metrics in lake_metrics.items():
@@ -614,7 +612,7 @@ def apply_lake_metrics(streams_dissolved, lake_metrics):
             if metric_name in streams_dissolved.columns:
                 streams_dissolved.loc[idx, metric_name] = value
 
-        if metrics["Length"] > 0:
+        if metrics["Length"] > 0 and "Slope" in streams_dissolved.columns:
             streams_dissolved.loc[idx, "Slope"] = metrics["strmDrop"] / metrics["Length"]
         elif "Slope" in streams_dissolved.columns:
             streams_dissolved.loc[idx, "Slope"] = 0.0
@@ -769,14 +767,16 @@ def process_reservoir_basins(paths: dict[str, str] | None = None):
             )
         lake_area_km2 = float(pd.to_numeric(lake_polys.iloc[0][LAKE_AREA_COLUMN], errors="coerce") or 0.0)
         lake_area_m2 = lake_area_km2 * 1e6
-        basin_area_m2 = float(merged_geom.area)
+        basin_area_m2 = float(areas_m2([merged_geom], target_crs).iloc[0])
         lake_to_links[l_id] = list(internal_links)
         lake_to_basin_area[l_id] = basin_area_m2
 
-        # Fraction of the merged basin covered by lake (works if basins are later split)
+        # Fraction of the merged basin covered by lake (works if basins are later split).
+        # Both areas are ground square metres; the polygon stays in the study CRS.
         intersection_geom = merged_geom.intersection(lake_geom)
         if basin_area_m2 > 0:
-            fractional_lake_in_basin = float(intersection_geom.area / basin_area_m2)
+            intersection_m2 = float(areas_m2([intersection_geom], target_crs).iloc[0])
+            fractional_lake_in_basin = intersection_m2 / basin_area_m2
         else:
             fractional_lake_in_basin = 0.0
         fractional_lake_in_basin = max(0.0, min(1.0, fractional_lake_in_basin))
@@ -837,7 +837,9 @@ def process_reservoir_basins(paths: dict[str, str] | None = None):
     streams_dissolved["DSLINKNO"] = streams_dissolved["DSLINKNO"].replace(swallowed_map)
     streams_dissolved = streams_dissolved.drop(columns=["USLINKNO1", "USLINKNO2"], errors="ignore")
     if "StraightL" in streams_dissolved.columns:
-        streams_dissolved["StraightL"] = streams_dissolved.geometry.map(straight_length)
+        streams_dissolved["StraightL"] = endpoint_lengths_m(
+            streams_dissolved.geometry, streams_dissolved.crs
+        ).to_numpy()
 
     # --- E. Assemble final basin fabric ---
     # Drop every swallowed subbasin, then append one merged reservoir polygon per lake.

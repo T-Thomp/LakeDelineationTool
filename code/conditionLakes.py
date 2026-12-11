@@ -74,7 +74,7 @@ from shapely.geometry import Point, box
 from shapely.ops import unary_union
 from scipy.ndimage import distance_transform_edt, binary_erosion, binary_dilation
 
-from utilities import load_overrides, off_domain_boundary_outlet
+from utilities import load_overrides, off_domain_boundary_outlet, point_distances_m, wgs84_point_coords
 from pipeline_paths import (
     FDR_CENTERLINE,
     LAKE_ID_COLUMN,
@@ -714,6 +714,11 @@ def find_stream_exit_candidates(
     """
     ysize, xsize = lake_mask.shape
     candidates = []
+    gauge_lon = gauge_lat = gauge_index = None
+    gauge_crs = None
+    if gauges is not None and not gauges.empty:
+        gauge_crs = gauges.crs
+        gauge_lon, gauge_lat, gauge_index = wgs84_point_coords(gauges.geometry, gauge_crs)
 
     for r, c in np.argwhere(boundary_mask & (src_win == 1)):
         dr, dc = get_d8_offset(fdr_win[r, c])
@@ -726,10 +731,11 @@ def find_stream_exit_candidates(
 
         pt = pixel_to_point(gt, xoff, yoff, r, c)
         link_no = wsno_to_link.get(w_win[r, c], -1)
-        if gauges is None or gauges.empty:
+        if gauge_lon is None:
             gauge_dist = float('inf')
         else:
-            gauge_distances = gauges.distance(pt)
+            # gauge_radius_meters is ground distance. pt and the gauges are in the raster CRS.
+            gauge_distances = point_distances_m(gauge_lon, gauge_lat, gauge_index, pt, gauge_crs)
             valid_gauges = gauge_distances[gauge_distances <= gauge_radius_meters]
             gauge_dist = valid_gauges.min() if not valid_gauges.empty else float('inf')
 

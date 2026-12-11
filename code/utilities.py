@@ -11,8 +11,17 @@ from pathlib import Path
 
 import geopandas as gpd
 import pandas as pd
+from pyproj import Geod
 from shapely.geometry import LineString, MultiLineString, Point
-from shapely.ops import nearest_points, unary_union
+from shapely.ops import linemerge, nearest_points, unary_union
+
+# Global equal-area CRS in metres (WGS 84 / NSIDC EASE-Grid 2.0 Global).
+# Polygon area is measured here. Length and distance use a WGS84 geodesic,
+# because this projection does not preserve distance. Study geometries stay
+# in their own CRS either way.
+EQUAL_AREA_CRS = "EPSG:6933"
+WGS84 = "EPSG:4326"
+_GEOD = Geod(ellps="WGS84")
 
 # ESRI Shapefile limits: 10-character column names, 254-character strings.
 SHAPEFILE_MAX_NAME = 10
@@ -31,6 +40,114 @@ SHAPEFILE_COLUMN_RENAMES: dict[str, str] = {
 
 # TauDEM cumulative/local areas in m² can exceed 1e10.
 WIDE_AREA_FLOAT_COLS = frozenset({"DSContArea", "USContArea", "lake_area", "lake_area_m2"})
+
+
+def _as_series(geometries, crs) -> gpd.GeoSeries:
+    if isinstance(geometries, gpd.GeoSeries):
+        series = geometries if geometries.crs is not None else geometries.set_crs(crs)
+    else:
+        series = gpd.GeoSeries(list(geometries), crs=crs)
+    if series.crs is None:
+        raise ValueError(
+            "Cannot measure area or length without a CRS. "
+            "The layer needs a geographic or projected coordinate system."
+        )
+    return series
+
+
+def to_equal_area(geometries, crs) -> gpd.GeoSeries:
+    """Copy geometries into the global equal-area CRS. Inputs are not changed."""
+    return _as_series(geometries, crs).to_crs(EQUAL_AREA_CRS)
+
+
+def to_wgs84(geometries, crs) -> gpd.GeoSeries:
+    """Copy geometries to WGS84. Inputs are not changed."""
+    return _as_series(geometries, crs).to_crs(WGS84)
+
+
+def areas_m2(geometries, crs) -> pd.Series:
+    """Ground area in square metres, one value per geometry."""
+    return to_equal_area(geometries, crs).area.fillna(0.0)
+
+
+def _geodesic_length(geom) -> float:
+    if geom is None or geom.is_empty:
+        return 0.0
+    if geom.geom_type in ("Point", "MultiPoint"):
+        return 0.0
+    if geom.geom_type == "GeometryCollection":
+        return float(sum(_geodesic_length(part) for part in geom.geoms))
+    return float(_GEOD.geometry_length(geom))
+
+
+def lengths_m(geometries, crs) -> pd.Series:
+    """Geodesic length in metres, one value per geometry."""
+    geographic = to_wgs84(geometries, crs)
+    return pd.Series(
+        (_geodesic_length(geom) for geom in geographic),
+        index=geographic.index,
+        dtype=float,
+    )
+
+
+def wgs84_point_coords(geometries, crs) -> tuple[list[float], list[float], pd.Index]:
+    """Longitude, latitude, and index for each point. Empty geometries are dropped."""
+    geographic = to_wgs84(geometries, crs)
+    lon: list[float] = []
+    lat: list[float] = []
+    index: list = []
+    for idx, geom in geographic.items():
+        if geom is None or geom.is_empty:
+            continue
+        point = geom if geom.geom_type == "Point" else geom.representative_point()
+        lon.append(float(point.x))
+        lat.append(float(point.y))
+        index.append(idx)
+    return lon, lat, pd.Index(index)
+
+
+def point_distances_m(lon, lat, index, target, crs) -> pd.Series:
+    """Geodesic metres from each (lon, lat) to one target geometry in ``crs``."""
+    if len(lon) == 0:
+        return pd.Series(dtype=float)
+    destination = to_wgs84([target], crs).iloc[0]
+    if destination is None or destination.is_empty:
+        return pd.Series(float("inf"), index=index)
+    point = destination if destination.geom_type == "Point" else destination.representative_point()
+    _, _, dist = _GEOD.inv(lon, lat, [float(point.x)] * len(lon), [float(point.y)] * len(lat))
+    return pd.Series(dist, index=index, dtype=float)
+
+
+def _endpoint_line(geom) -> LineString:
+    """Straight segment between the first and last vertex, or an empty line."""
+    if geom is None or getattr(geom, "is_empty", True):
+        return LineString()
+    if geom.geom_type == "MultiLineString":
+        merged = linemerge(geom)
+        if merged is not None and not merged.is_empty:
+            geom = merged
+    if geom.geom_type == "MultiLineString":
+        parts = [part for part in geom.geoms if not part.is_empty]
+        if not parts:
+            return LineString()
+        geom = max(parts, key=lambda part: part.length)
+    if geom.geom_type != "LineString":
+        return LineString()
+    coords = list(geom.coords)
+    if len(coords) < 2:
+        return LineString()
+    return LineString([coords[0], coords[-1]])
+
+
+def endpoint_lengths_m(geometries, crs) -> pd.Series:
+    """Straight-line ground distance in metres between each line's endpoints."""
+    if isinstance(geometries, gpd.GeoSeries):
+        index = geometries.index
+        lines = [_endpoint_line(geom) for geom in geometries]
+    else:
+        lines = [_endpoint_line(geom) for geom in geometries]
+        index = range(len(lines))
+    return lengths_m(gpd.GeoSeries(lines, index=index, crs=crs), crs)
 
 
 def strip_point_join_artifacts(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
@@ -589,11 +706,11 @@ def _adjacent_channel(
     geom = _polygon(basins.geometry.iloc[index])
     if geom is None:
         return None
-    border = geom.boundary
     best: str | None = None
     best_score = (0.0, 0.0)
     nearest: str | None = None
     nearest_dist = None
+    nearest_reach = 0.0
     for channel_id in receivers:
         if channel_id == basin_id:
             continue
@@ -603,26 +720,27 @@ def _adjacent_channel(
         other = _polygon(basins.geometry.iloc[other_at])
         if other is None:
             continue
-        overlap = float(geom.intersection(other).area or 0.0)
-        shared = border.intersection(other.boundary)
-        length = float(getattr(shared, "length", 0.0) or 0.0)
+        overlap_geom = geom.intersection(other)
+        overlap = float(areas_m2([overlap_geom], basins.crs).iloc[0]) if not overlap_geom.is_empty else 0.0
+        shared = geom.boundary.intersection(other.boundary)
+        length = float(lengths_m([shared], basins.crs).iloc[0]) if not shared.is_empty else 0.0
         score = (overlap, length)
         if score > best_score:
             best_score = score
             best = channel_id
-        dist = float(geom.distance(other))
+        near_a, near_b = nearest_points(geom, other)
+        dist = float(point_distances_m(*wgs84_point_coords([near_a], basins.crs), near_b, basins.crs).iloc[0])
         if nearest_dist is None or dist < nearest_dist:
             nearest_dist = dist
             nearest = channel_id
+            nearest_reach = float(lengths_m([geom.boundary], basins.crs).iloc[0])
     if best is not None and best_score > (0.0, 0.0):
         return best
     if nearest is None or nearest_dist is None:
         return None
     # A corner touch, or a seam that is only a short gap after dissolve.
-    reach = geom.length or 0.0
-    tolerance = max(1.0, reach * 1e-4)
-    if basins.crs is not None and getattr(basins.crs, "is_geographic", False):
-        tolerance = 1e-4
+    # nearest_dist and the reach are ground metres from the equal-area copy.
+    tolerance = max(1.0, nearest_reach * 1e-4)
     if nearest_dist <= tolerance:
         return nearest
     return None
