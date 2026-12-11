@@ -31,14 +31,14 @@ def _study_settings(tmp_path_factory):
 
 
 def test_off_domain_helper_still_flags_us_edge_crossing():
-    """US off-domain can still yield a boundary point even when DS continues.
+    """US off-DEM can still yield a boundary point even when DS continues.
 
     Callers must prefer a real delineated outlet when one exists.
     """
     from utilities import off_domain_boundary_outlet
 
-    domain = box(0, 0, 100, 100)
-    # Upstream of the lake sits west of the domain; the outlet end is inside.
+    dem = box(0, 0, 100, 100)
+    # Upstream of the lake sits west of the DEM; the outlet end is inside.
     lake = box(-20, 40, 80, 60)
     streams = gpd.GeoDataFrame(
         {
@@ -52,7 +52,7 @@ def test_off_domain_helper_still_flags_us_edge_crossing():
         }
     )
 
-    found = off_domain_boundary_outlet(lake, domain, streams)
+    found = off_domain_boundary_outlet(lake, dem, streams)
     assert found is not None
     _point, link, exits = found
     assert link == 10
@@ -131,18 +131,19 @@ def test_combining_basins_keeps_real_outlet_when_us_off_domain(tmp_path, capsys,
         frame.to_file(path)
         paths[name] = str(path)
 
-    domain = tmp_path / "pass1_basins.shp"
-    gpd.GeoDataFrame(geometry=[box(0, 0, 100, 100)], crs=crs).to_file(domain)
-
     merged_basins = tmp_path / "basins_merged.shp"
     merged_streams = tmp_path / "streams_merged.shp"
     monkeypatch.setattr(combiningBasins, "OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(combiningBasins, "WORKING_BASINS_MERGED", merged_basins)
     monkeypatch.setattr(combiningBasins, "WORKING_STREAMS_MERGED", merged_streams)
-    monkeypatch.setattr(combiningBasins, "PASS1_BASINS", domain)
     monkeypatch.setattr(combiningBasins, "PASS3_WATERSHEDS_TIF", tmp_path / "missing.tif")
     monkeypatch.setattr(combiningBasins, "OVERRIDES_CSV", str(tmp_path / "no-overrides.csv"))
     monkeypatch.setattr(combiningBasins, "ensure_output_dirs", lambda: None)
+    monkeypatch.setattr(
+        combiningBasins,
+        "raster_extent_polygon",
+        lambda *_args, **_kwargs: box(0, 0, 100, 100),
+    )
     monkeypatch.setattr(
         combiningBasins,
         "off_domain_boundary_outlet",
@@ -156,7 +157,4 @@ def test_combining_basins_keeps_real_outlet_when_us_off_domain(tmp_path, capsys,
     assert len(lake_rows) == 1
     assert int(lake_rows.iloc[0]["DN"]) == real_outlet_link
     assert int(lake_rows.iloc[0]["DN"]) != boundary_link
-
-    message = capsys.readouterr().out
-    assert "delineated outlet was found" in message
-    assert "keeping the real outflow" in message
+    assert "keeping the real outflow" not in capsys.readouterr().out

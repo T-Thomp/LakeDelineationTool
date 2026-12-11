@@ -79,13 +79,13 @@ from utilities import (
     load_overrides,
     off_domain_boundary_outlet,
     point_distances_m,
+    raster_extent_polygon,
     warn_no_lakes,
     wgs84_point_coords,
 )
 from pipeline_paths import (
     FDR_CENTERLINE,
     LAKE_ID_COLUMN,
-    PASS1_BASINS,
     PASS1_STREAMS,
     PASS1_WATERSHEDS_TIF,
     PREP_GAUGES,
@@ -1209,8 +1209,8 @@ def process_single_lake(
     # Prefer a real delineated stream exit when US is off-domain but DS is not.
     if domain_outlet is not None and not surviving_candidates:
         print(
-            f"Warning: lake {lake_id} is off the geofabric domain. "
-            "Outlet set to the center of the lake on the domain boundary."
+            f"Warning: lake {lake_id} is off the DEM. "
+            "Outlet set to the midpoint of the lake on the DEM boundary."
         )
         chosen_outlet = {"win_rc": domain_outlet, "point": None, "link_no": -1, "local_accum": -1}
         selection_type = "domain_boundary"
@@ -1219,7 +1219,7 @@ def process_single_lake(
     else:
         if domain_outlet is not None and surviving_candidates:
             print(
-                f"Lake {lake_id} crosses the geofabric domain edge, "
+                f"Lake {lake_id} crosses the DEM edge, "
                 "but a delineated outlet was found; keeping the real outflow."
             )
         chosen_outlet, selection_type, is_carved_override, breakout_path = select_outlet_for_lake(
@@ -1590,8 +1590,7 @@ def process_raster_reservoir_routing(
 
         lakes = lakes.to_crs(raster_proj)
         streams_on_raster = streams_gdf.to_crs(raster_proj)
-        geofabric = gpd.read_file(PASS1_BASINS).to_crs(raster_proj)
-        geofabric_domain = geofabric.geometry.union_all()
+        dem_domain = raster_extent_polygon(output_fdr_path, target_crs=raster_proj)
         lake_through_linknos = build_lake_through_stream_linknos(lakes, streams_gdf)
 
         if not os.path.exists(gauges_vector_path):
@@ -1650,7 +1649,7 @@ def process_raster_reservoir_routing(
             )
             domain_outlet_wkt = None
             if lake_id not in manual_outlet_ids:
-                found = off_domain_boundary_outlet(lake_geometry, geofabric_domain, streams_on_raster)
+                found = off_domain_boundary_outlet(lake_geometry, dem_domain, streams_on_raster)
                 if found is not None:
                     # Used only if no real stream exit is found during routing.
                     domain_outlet_wkt = found[0].wkt

@@ -205,15 +205,11 @@ def test_combining_basins_writes_unmerged_fabric(tmp_path, capsys, monkeypatch):
         frame.to_file(path)
         paths[name] = str(path)
     paths["lakes"] = str(_empty_lakes(tmp_path / "lakes.shp", crs))
-    domain = tmp_path / "pass1_basins.shp"
-    basin.to_file(domain)
-
     merged_basins = tmp_path / "basins_merged.shp"
     merged_streams = tmp_path / "streams_merged.shp"
     monkeypatch.setattr(combiningBasins, "OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(combiningBasins, "WORKING_BASINS_MERGED", merged_basins)
     monkeypatch.setattr(combiningBasins, "WORKING_STREAMS_MERGED", merged_streams)
-    monkeypatch.setattr(combiningBasins, "PASS1_BASINS", domain)
     monkeypatch.setattr(combiningBasins, "PASS3_WATERSHEDS_TIF", tmp_path / "missing.tif")
     monkeypatch.setattr(combiningBasins, "OVERRIDES_CSV", str(tmp_path / "no-overrides.csv"))
     monkeypatch.setattr(combiningBasins, "ensure_output_dirs", lambda: None)

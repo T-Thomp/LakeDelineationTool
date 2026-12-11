@@ -86,17 +86,18 @@ from utilities import (
     load_overrides,
     off_domain_boundary_outlet,
     point_distances_m,
+    raster_extent_polygon,
     warn_no_lakes,
     wgs84_point_coords,
 )
 from pipeline_paths import (
     PATHS as PIPELINE_PATHS,
+    INPUT_DEM,
     LAKE_AREA_COLUMN,
     LAKE_ID_COLUMN,
     LAKE_TYPE_COLUMN,
     PREP_GAUGES,
     PREP_LAKES,
-    PASS1_BASINS,
     PASS3_WATERSHEDS_TIF,
     SNAPPED_OUTLETS,
     WORKING,
@@ -680,16 +681,15 @@ def process_reservoir_basins(paths: dict[str, str] | None = None):
     intersection = intersection.to_crs(target_crs)
     basins = basins.to_crs(target_crs)
     gauges = gauges.to_crs(target_crs)
-    geofabric = gpd.read_file(PASS1_BASINS).to_crs(target_crs)
-    domain = geofabric.geometry.union_all()
-
     overrides_gdf = load_overrides(OVERRIDES_CSV, target_crs.to_wkt())
     link_to_dout, link_to_accum, link_to_downstream, link_to_strmorder = build_stream_lookup_tables(streams)
 
     buffer_dist = estimate_search_buffer(basins, PASS3_WATERSHEDS_TIF)
     cell_size = buffer_dist / 0.75  # reverse the 0.75 factor to get DEM resolution
 
+    dem_domain = None
     if not no_lakes:
+        dem_domain = raster_extent_polygon(INPUT_DEM, target_crs=target_crs)
         lakes = lakes.to_crs(target_crs)
         if LAKE_ID_COLUMN not in lakes.columns:
             raise KeyError(
@@ -732,14 +732,14 @@ def process_reservoir_basins(paths: dict[str, str] | None = None):
 
         lake_geom = lake_polys.geometry.union_all()
         has_override = not overrides_gdf[overrides_gdf["lake_id"] == str(l_id)].empty
-        # Prefer a real delineated outflow when US is off-domain but the DS outlet is not.
-        boundary_outlet = None if has_override else off_domain_boundary_outlet(lake_geom, domain, streams)
+        # Prefer a real delineated outflow when US is off-DEM but the DS outlet is not.
+        boundary_outlet = None if has_override else off_domain_boundary_outlet(lake_geom, dem_domain, streams)
 
         exit_links = set()
         if boundary_outlet is not None and out_pts.empty:
             print(
-                f"Warning: lake {l_id} is off the geofabric domain. "
-                "Outlet set to the center of the lake on the domain boundary."
+                f"Warning: lake {l_id} is off the DEM. "
+                "Outlet set to the midpoint of the lake on the DEM boundary."
             )
             _outlet_point, winner_id, exit_links = boundary_outlet
             # Each place the lake leaves is its own outflow, same as a normal lake.
@@ -747,12 +747,6 @@ def process_reservoir_basins(paths: dict[str, str] | None = None):
         else:
             if out_pts.empty:
                 continue
-
-            if boundary_outlet is not None:
-                print(
-                    f"Lake {l_id} crosses the geofabric domain edge, "
-                    "but a delineated outlet was found; keeping the real outflow."
-                )
 
             # B. Outlet selection
             outflow_candidates = build_outflow_candidates(

@@ -17,7 +17,6 @@ from pipeline_paths import (
     FDR_CENTERLINE,
     FINAL_POUR_POINTS,
     LAKE_ID_COLUMN,
-    PASS1_BASINS,
     PASS2_STREAMS,
     PASS2_WATERSHEDS_TIF,
     PREP_GAUGES,
@@ -30,6 +29,7 @@ from utilities import (
     export_shapefile,
     has_lake_features,
     off_domain_boundary_outlet,
+    raster_extent_polygon,
     strip_point_join_artifacts,
     warn_no_lakes,
 )
@@ -165,8 +165,7 @@ def extract_reservoir_io_points(paths):
     
     lakes = lakes.to_crs(raster_proj)
     streams_on_raster = streams_gdf.to_crs(raster_proj)
-    geofabric = gpd.read_file(PASS1_BASINS).to_crs(raster_proj)
-    geofabric_domain = geofabric.geometry.union_all()
+    dem_domain = raster_extent_polygon(ds_fdr)
 
     src_srs = osr.SpatialReference()
     src_srs.ImportFromWkt(raster_proj)
@@ -374,17 +373,17 @@ def extract_reservoir_io_points(paths):
             else:
                 resolved_inflows.append(inf)
 
-        # Boundary fallback only when the lake leaves the domain and no real DS outlet
-        # was delineated (e.g. outlet itself is off-domain). If US is off-domain but the
-        # DS outlet is on-domain, keep the delineated outflow and skip the edge point.
+        # Boundary fallback only when the lake leaves the DEM and no real DS outlet
+        # was delineated (e.g. outlet itself is off-DEM). If US is off-DEM but the
+        # DS outlet is on-DEM, keep the delineated outflow and skip the edge point.
         full_geom = lake_unions.get(lake_id, geom)
-        boundary_outlet = off_domain_boundary_outlet(full_geom, geofabric_domain, streams_on_raster)
+        boundary_outlet = off_domain_boundary_outlet(full_geom, dem_domain, streams_on_raster)
         if boundary_outlet is not None and not final_outflows:
             if lake_id not in placed_boundary_outlets:
                 placed_boundary_outlets.add(lake_id)
                 print(
-                    f"Warning: lake {lake_id} is off the geofabric domain. "
-                    "Outlet set to the center of the lake on the domain boundary."
+                    f"Warning: lake {lake_id} is off the DEM. "
+                    "Outlet set to the midpoint of the lake on the DEM boundary."
                 )
                 outlet_point, _terminal_link, _exit_links = boundary_outlet
                 transformed_pt = raster_to_stream_transform.TransformPoint(outlet_point.x, outlet_point.y)
@@ -394,7 +393,7 @@ def extract_reservoir_io_points(paths):
         elif boundary_outlet is not None and final_outflows and lake_id not in placed_boundary_outlets:
             placed_boundary_outlets.add(lake_id)
             print(
-                f"Lake {lake_id} crosses the geofabric domain edge, "
+                f"Lake {lake_id} crosses the DEM edge, "
                 "but a delineated outlet was found; keeping the real outflow."
             )
 

@@ -12,7 +12,7 @@ from pathlib import Path
 import geopandas as gpd
 import pandas as pd
 from pyproj import Geod
-from shapely.geometry import LineString, MultiLineString, Point
+from shapely.geometry import LineString, MultiLineString, Point, box
 from shapely.ops import linemerge, nearest_points, unary_union
 
 # Global equal-area CRS in metres (WGS 84 / NSIDC EASE-Grid 2.0 Global).
@@ -190,16 +190,53 @@ def _on_domain_boundary(point, domain_geom, tolerance):
     return point is not None and domain_geom.boundary.distance(point) <= tolerance
 
 
-def off_domain_boundary_outlet(lake_geom, domain_geom, streams):
-    """Outlet where a lake runs off the geofabric.
+def raster_extent_polygon(raster, target_crs=None):
+    """Return a shapely polygon for a raster's geographic extent.
 
-    ``domain_geom`` is the basin coverage, not the raster rectangle. Returns
-    ``(point, link_id, exit_ids)`` when part of the lake lies outside that
-    coverage and a stream in the lake is terminal or meets the domain edge.
-    The point is the midpoint of the most downstream exit, on the domain
-    boundary. ``exit_ids`` is every exit link, one per place the lake leaves.
-    Returns None when the lake is inside the domain or the stream keeps going
-    to a real downstream link.
+    ``raster`` may be a path or an open GDAL dataset. When ``target_crs`` is
+    set, the box is reprojected from the raster CRS into that CRS.
+    """
+    from osgeo import gdal
+
+    owns_dataset = False
+    if isinstance(raster, (str, Path, os.PathLike)):
+        dataset = gdal.Open(str(raster))
+        owns_dataset = True
+    else:
+        dataset = raster
+    if dataset is None:
+        raise FileNotFoundError(f"Could not open raster for extent: {raster}")
+
+    try:
+        gt = dataset.GetGeoTransform()
+        x0, dx, _rx, y0, _ry, dy = gt
+        x1 = x0 + dataset.RasterXSize * dx
+        y1 = y0 + dataset.RasterYSize * dy
+        extent = box(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+        raster_crs = dataset.GetProjection() or None
+    finally:
+        if owns_dataset:
+            dataset = None
+
+    if target_crs is None or not raster_crs:
+        return extent
+    return (
+        gpd.GeoDataFrame(geometry=[extent], crs=raster_crs)
+        .to_crs(target_crs)
+        .geometry.iloc[0]
+    )
+
+
+def off_domain_boundary_outlet(lake_geom, domain_geom, streams):
+    """Outlet where a lake runs off the DEM.
+
+    ``domain_geom`` should be the DEM (or FDR) raster rectangle, not the
+    geofabric basin union. Returns ``(point, link_id, exit_ids)`` when part of
+    the lake lies outside that extent and a stream in the lake is terminal or
+    meets the DEM edge. The point is the midpoint of the most downstream exit
+    on the DEM boundary. ``exit_ids`` is every exit link, one per place the
+    lake leaves. Returns None when the lake is inside the DEM or the stream
+    keeps going to a real downstream link.
 
     Callers must prefer a real delineated outflow when one exists. An upstream
     edge crossing alone is not enough to replace a valid downstream outlet.
